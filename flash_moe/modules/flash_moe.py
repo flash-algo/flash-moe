@@ -62,7 +62,7 @@ class FlashMoE(nn.Module):
         hidden_states = hidden_states.view(-1, self.hidden_size)
 
         # get routing logits with router gate
-        router_logits = self.router_gate(self.router_norm(hidden_states))
+        router_logits = self.router_norm(self.router_gate(hidden_states))
         router_logits = router_logits.view(bsz * seq_len, 2, -1).transpose(0, 1)
 
         # Calculate log probabilities for routing
@@ -144,9 +144,7 @@ class FlashMoE_Pytorch(nn.Module):
         bsz, seq_len, _ = hidden_states.shape
 
         # get routing logits with router gate
-        router_logits = self.router_gate(
-            self.router_norm(hidden_states.view(-1, self.hidden_size))
-        )
+        router_logits = self.router_norm(self.router_gate(hidden_states.view(-1, self.hidden_size)))
         router_logits = router_logits.view(bsz * seq_len, 2, -1).transpose(0, 1)
 
         # Calculate log probabilities for routing
