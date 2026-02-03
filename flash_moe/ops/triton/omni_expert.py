@@ -3,7 +3,7 @@ import torch
 import triton
 from triton import language as tl
 
-from flash_moe.ops.utils import ensure_contiguous
+from flash_moe.ops.triton import utils, omni_scheduling
 
 
 @triton.jit
@@ -11,19 +11,12 @@ def silu(x):
     return x * tl.sigmoid(x)
 
 
+fwd_scores_tail_autotune_configs = utils.get_autotune_configs()
+
+
 @triton.autotune(
-    configs=[
-        triton.Config({"BLOCK_M": 32, "BLOCK_N": 64}, num_warps=4, num_stages=4),
-        triton.Config({"BLOCK_M": 32, "BLOCK_N": 128}, num_warps=4, num_stages=4),
-        triton.Config({"BLOCK_M": 32, "BLOCK_N": 256}, num_warps=4, num_stages=4),
-        triton.Config({"BLOCK_M": 64, "BLOCK_N": 64}, num_warps=4, num_stages=4),
-        triton.Config({"BLOCK_M": 64, "BLOCK_N": 128}, num_warps=4, num_stages=4),
-        triton.Config({"BLOCK_M": 64, "BLOCK_N": 256}, num_warps=4, num_stages=4),
-        triton.Config({"BLOCK_M": 128, "BLOCK_N": 64}, num_warps=8, num_stages=4),
-        triton.Config({"BLOCK_M": 128, "BLOCK_N": 128}, num_warps=8, num_stages=4),
-        triton.Config({"BLOCK_M": 128, "BLOCK_N": 256}, num_warps=8, num_stages=4),
-    ],
-    key=["hidden_size"],
+    configs=fwd_scores_tail_autotune_configs,
+    key=utils.FWD_SCORES_TAIL_AUTOTUNE_KEYS,
 )
 @triton.heuristics(
     {
@@ -118,19 +111,12 @@ def _fwd_scores_tail_kernel(
     )
 
 
+fwd_states_tail_autotune_configs = utils.get_autotune_configs()
+
+
 @triton.autotune(
-    configs=[
-        triton.Config({"BLOCK_M": 32, "BLOCK_N": 64}, num_warps=4, num_stages=4),
-        triton.Config({"BLOCK_M": 32, "BLOCK_N": 128}, num_warps=4, num_stages=4),
-        triton.Config({"BLOCK_M": 32, "BLOCK_N": 256}, num_warps=4, num_stages=4),
-        triton.Config({"BLOCK_M": 64, "BLOCK_N": 64}, num_warps=4, num_stages=4),
-        triton.Config({"BLOCK_M": 64, "BLOCK_N": 128}, num_warps=4, num_stages=4),
-        triton.Config({"BLOCK_M": 64, "BLOCK_N": 256}, num_warps=4, num_stages=4),
-        triton.Config({"BLOCK_M": 128, "BLOCK_N": 64}, num_warps=8, num_stages=4),
-        triton.Config({"BLOCK_M": 128, "BLOCK_N": 128}, num_warps=8, num_stages=4),
-        triton.Config({"BLOCK_M": 128, "BLOCK_N": 256}, num_warps=8, num_stages=4),
-    ],
-    key=["hidden_size"],
+    configs=fwd_states_tail_autotune_configs,
+    key=utils.FWD_STATES_TAIL_AUTOTUNE_KEYS,
     reset_to_zero=["Out"],
 )
 @triton.heuristics(
@@ -141,14 +127,14 @@ def _fwd_scores_tail_kernel(
 @triton.jit
 def _fwd_states_tail_kernel(
     S,
-    W,
+    V,
     G,
     Out,
     sorted_token_ids,
     expert_offsets,
     stride_sm,
-    stride_wk,
-    stride_wn,
+    stride_vk,
+    stride_vn,
     stride_gm,
     stride_im,
     stride_om,
@@ -186,7 +172,7 @@ def _fwd_states_tail_kernel(
     # Initialize pointers
     s_ptrs = S + pair_ids * stride_sm
     g_ptrs = G + pair_ids * stride_gm
-    w_ptrs = W + pid_k * stride_wk + offs_n * stride_wn
+    v_ptrs = V + pid_k * stride_vk + offs_n * stride_vn
     o_ptrs = Out + token_ids[:, None] * stride_om + offs_n[None, :] * stride_on
 
     # Load s
@@ -197,14 +183,13 @@ def _fwd_states_tail_kernel(
     # Compute gated s
     gs = silu(s).cast(g.dtype) * g
 
-    # Load w
+    # Load v
     if EVEN_N:
-        w = tl.load(w_ptrs)
+        v = tl.load(v_ptrs)
     else:
-        w = tl.load(w_ptrs, mask=offs_n < hidden_size, other=0.0)
-
+        v = tl.load(v_ptrs, mask=offs_n < hidden_size, other=0.0)
     # Compute o
-    o = gs[:, None] * w[None, :]
+    o = gs[:, None] * v[None, :]
 
     # Write back o
     if EVEN_N:
@@ -217,3 +202,227 @@ def _fwd_states_tail_kernel(
         )
 
 
+fwd_scores_group_autotune_configs = utils.get_autotune_configs()
+
+
+@triton.autotune(
+    configs=fwd_scores_group_autotune_configs,
+    key=utils.FWD_SCORES_GROUP_AUTOTUNE_KEYS,
+)
+@triton.heuristics(
+    {
+        "EVEN_N": lambda args: args["hidden_size"] % args["BLOCK_N"] == 0,
+    }
+)
+@triton.jit
+def _fwd_scores_group_kernel(
+    X,
+    W,
+    S,
+    token_rows,
+    group_offsets,
+    active_expert_ids,
+    stride_xm,
+    stride_xn,
+    stride_wk,
+    stride_wn,
+    stride_sm,
+    stride_sk,
+    stride_rm,
+    stride_off,
+    stride_am,
+    num_tokens,
+    num_experts,
+    num_active,
+    hidden_size: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    EVEN_N: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    pid_g = tl.program_id(0)
+    pid_m = tl.program_id(1)
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_k = tl.arange(0, GROUP_SIZE)
+    offs_nb = tl.arange(0, BLOCK_N)
+
+    seg_start = tl.load(group_offsets + pid_g * stride_off)
+    seg_end = tl.load(group_offsets + (pid_g + 1) * stride_off)
+
+    row_ids = seg_start + offs_m
+    mask_m = row_ids < seg_end
+
+    token_ids = tl.load(token_rows + row_ids * stride_rm, mask=mask_m, other=0)
+    mask_m &= token_ids < num_tokens
+
+    expert_comp_ids = pid_g * GROUP_SIZE + offs_k
+    mask_k = expert_comp_ids < num_active
+
+    expert_orig = tl.load(
+        active_expert_ids + expert_comp_ids * stride_am,
+        mask=mask_k,
+        other=0,
+    ).to(tl.int32)
+    mask_k &= expert_orig < num_experts
+
+    acc_s = tl.zeros((BLOCK_M, GROUP_SIZE), dtype=tl.float32)
+    x_ptrs = X + token_ids[:, None] * stride_xm
+
+    for start_n in range(0, hidden_size, BLOCK_N):
+        start_n = tl.multiple_of(start_n, BLOCK_N)
+        offs_n = start_n + offs_nb
+
+        if EVEN_N:
+            x = tl.load(
+                x_ptrs + offs_n[None, :] * stride_xn,
+                mask=mask_m[:, None],
+                other=0.0,
+            )
+        else:
+            x = tl.load(
+                x_ptrs + offs_n[None, :] * stride_xn,
+                mask=mask_m[:, None] & (offs_n[None, :] < hidden_size),
+                other=0.0,
+            )
+
+        w_tile = tl.load(
+            W + expert_orig[None, :] * stride_wk + offs_n[:, None] * stride_wn,
+            mask=mask_k[None, :]
+            if EVEN_N
+            else (mask_k[None, :] & (offs_n[:, None] < hidden_size)),
+            other=0.0,
+        )
+
+        acc_s += tl.dot(x, w_tile)
+
+    tl.store(
+        S + row_ids[:, None] * stride_sm + offs_k[None, :] * stride_sk,
+        acc_s,
+        mask=mask_m[:, None] & mask_k[None, :],
+    )
+
+
+fwd_states_group_autotune_configs = utils.get_autotune_configs()
+
+@triton.autotune(
+    configs=fwd_states_group_autotune_configs,
+    key=utils.FWD_STATES_GROUP_AUTOTUNE_KEYS,
+)
+@triton.heuristics(
+    {
+        "EVEN_N": lambda args: args["hidden_size"] % args["BLOCK_N"] == 0,
+    }
+)
+@triton.jit
+def _fwd_states_group_kernel(
+    S,
+    V,
+    g_dense,
+    Out,
+    token_rows,
+    group_offsets,
+    active_expert_ids,
+    stride_sm,
+    stride_sk,
+    stride_vk,
+    stride_vn,
+    stride_gm,
+    stride_gk,
+    stride_om,
+    stride_on,
+    stride_rm,
+    stride_off,
+    stride_am,
+    num_tokens,
+    num_experts,
+    num_active,
+    hidden_size: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    EVEN_N: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    pid_g = tl.program_id(0)
+    pid_m = tl.program_id(1)
+    pid_n = tl.program_id(2)
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_k = tl.arange(0, GROUP_SIZE)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+
+    seg_start = tl.load(group_offsets + pid_g * stride_off)
+    seg_end = tl.load(group_offsets + (pid_g + 1) * stride_off)
+
+    row_ids = seg_start + offs_m
+    mask_m = row_ids < seg_end
+
+    token_ids = tl.load(token_rows + row_ids * stride_rm, mask=mask_m, other=0)
+    mask_m &= token_ids < num_tokens
+
+    expert_comp_ids = pid_g * GROUP_SIZE + offs_k
+    mask_k = expert_comp_ids < num_active
+
+    expert_orig = tl.load(
+        active_expert_ids + expert_comp_ids * stride_am,
+        mask=mask_k,
+        other=0,
+    ).to(tl.int32)
+    mask_k &= expert_orig < num_experts
+
+    s = tl.load(
+        S + row_ids[:, None] * stride_sm + offs_k[None, :] * stride_sk,
+        mask=mask_m[:, None] & mask_k[None, :],
+        other=0.0,
+    )
+
+    g = tl.load(
+        g_dense + row_ids[:, None] * stride_gm + offs_k[None, :] * stride_gk,
+        mask=mask_m[:, None] & mask_k[None, :],
+        other=0.0,
+    )
+
+    gs = (silu(s) * g).to(g.dtype)
+
+    v_tile = tl.load(
+        V + expert_orig[:, None] * stride_vk + offs_n[None, :] * stride_vn,
+        mask=mask_k[:, None]
+        if EVEN_N
+        else (mask_k[:, None] & (offs_n[None, :] < hidden_size)),
+        other=0.0,
+    )
+
+    o = tl.dot(gs, v_tile)
+    o_ptrs = Out + token_ids[:, None] * stride_om
+
+    if EVEN_N:
+        tl.atomic_add(
+            o_ptrs + offs_n[None, :] * stride_on,
+            o.to(tl.float32),
+            mask=mask_m[:, None],
+        )
+    else:
+        tl.atomic_add(
+            o_ptrs + offs_n[None, :] * stride_on,
+            o.to(tl.float32),
+            mask=mask_m[:, None] & (offs_n[None, :] < hidden_size),
+        )
+
+
+def _omni_expert_forward(
+    X: torch.Tensor,
+    W: torch.Tensor,
+    V: torch.Tensor,
+    G: torch.Tensor,
+    Indices: torch.Tensor,
+    group_size: int,
+):
+    num_tokens, hidden_size = X.shape
+    num_experts = W.shape[0]
+
+    scheduling_info = omni_scheduling.split_group_and_tail_torch(
+        G=G,
+        Indices=Indices,
+        num_experts=num_experts,
+        group_size=group_size,
+    )
