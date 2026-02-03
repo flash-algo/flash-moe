@@ -38,8 +38,8 @@ class SchedulingInfo:
 
 
 def split_group_and_tail_torch(
-	Indices: torch.Tensor,
 	G: torch.Tensor,
+	Indices: torch.Tensor,
 	num_experts: int,
 	group_size: int,
 ):
@@ -47,8 +47,8 @@ def split_group_and_tail_torch(
     Split (token, expert) pairs into group and tail pairs.
 
 	Args:
-		Indices: (num_tokens, top_k) expert ids
 		G: (num_tokens, top_k) routing weights
+		Indices: (num_tokens, top_k) expert ids
 		num_experts: total experts
 		group_size: group size for grouping.
 
@@ -155,4 +155,14 @@ def split_group_and_tail_torch(
 	tail_expert_ids = flat_indices[tail_perm]
 	tail_routing_weights = flat_g[tail_perm]
 
-	return group_token_ids, group_expert_ids, group_routing_weights, group_offsets, max_rows_per_group, group_row_counts,tail_token_ids, tail_expert_ids, tail_routing_weights
+	return SchedulingInfo(
+		group_token_ids=group_token_ids,
+		group_expert_ids=group_expert_ids,
+		group_routing_weights=group_routing_weights,
+		group_offsets=group_offsets,
+		max_rows_per_group=max_rows_per_group,
+		group_row_counts=group_row_counts,
+		tail_token_ids=tail_token_ids,
+		tail_expert_ids=tail_expert_ids,
+		tail_routing_weights=tail_routing_weights,
+	)
